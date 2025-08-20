@@ -36,8 +36,8 @@ MINIMAL_HIDDEN_DIM = 4
 # Simulation Parameters
 TRAIN_END_DATE = datetime(2024, 12, 31)
 SIM_END_DATE = datetime(2050, 12, 31)
-# Number of Monte Carlo paths. Increase (e.g., 1000) for robust results.
-N_SIMULATIONS = 100 
+# Number of Monte Carlo paths for robust statistical averaging
+N_SIMULATIONS = 1000 
 
 # ============================================================
 # GRU MODEL DEFINITION (From gru_minimal_core_1day_enhanced.py)
@@ -543,27 +543,202 @@ if __name__ == "__main__":
     final_prices = average_paths_df.iloc[-1].sort_values(ascending=False)
     print(final_prices.round(2))
     
-    # Visualization
-    plt.figure(figsize=(14, 8))
-    for scenario in average_paths_df.columns:
-        plt.plot(average_paths_df.index, average_paths_df[scenario], label=scenario)
+    # ============================================================
+    # LOAD ORIGINAL SCENARIO PROJECTIONS FOR COMPARISON
+    # ============================================================
     
-    plt.title(f'Average Simulated SPY Price Paths (GARCH-GRU Hybrid, N={N_SIMULATIONS})')
-    plt.xlabel('Date')
-    plt.ylabel('SPY Price (USD)')
-    plt.legend()
-    plt.grid(True, which='both', linestyle='--', linewidth=0.5)
-    plt.show()
+    def load_scenario_projections(csv_filepath, start_price):
+        """Load and process the original scenario projections for plotting."""
+        climate_data = pd.read_csv(csv_filepath)
+        climate_data = climate_data[climate_data['Year'] <= SIM_END_DATE.year]
+        
+        scenario_projections = {}
+        
+        for scenario_name in climate_data['Scenario'].unique():
+            scenario_df = climate_data[climate_data['Scenario'] == scenario_name].copy()
+            
+            # Create date index for year-end points
+            scenario_df['Date'] = pd.to_datetime(scenario_df['Year'].astype(str) + '-12-31')
+            scenario_df = scenario_df.set_index('Date')[['SPY_Price']]
+            
+            # Rebase to match the starting price
+            start_year_anchor = pd.to_datetime(f"{TRAIN_END_DATE.year}-12-31")
+            if start_year_anchor in scenario_df.index:
+                scenario_base_price = scenario_df.loc[start_year_anchor]['SPY_Price']
+                scaling_factor = start_price / scenario_base_price
+                scenario_df['SPY_Price'] = scenario_df['SPY_Price'] * scaling_factor
+            
+            # Add the actual start date/price
+            if TRAIN_END_DATE not in scenario_df.index:
+                scenario_df.loc[TRAIN_END_DATE] = start_price
+                scenario_df = scenario_df.sort_index()
+            
+            scenario_projections[scenario_name] = scenario_df['SPY_Price']
+        
+        return scenario_projections
+    
+    # Load original scenario projections
+    scenario_projections = load_scenario_projections(climate_scenarios_file, simulation_inputs['start_price'])
+    
+    # ============================================================
+    # CREATE COMPARISON PLOTS (2x3 MATRIX LAYOUT)
+    # ============================================================
+    
+    print("\nCreating comparison plots...")
+    
+    # Create figure with 2x3 subplots (landscape orientation)
+    fig, axes = plt.subplots(2, 3, figsize=(18, 12))
+    fig.suptitle(f'SPY Climate Scenarios: Average Simulated Path vs Scenario Projection\n(N={N_SIMULATIONS} Monte Carlo paths)', 
+                 fontsize=16, fontweight='bold')
+    
+    # Flatten axes for easier iteration
+    axes = axes.flatten()
+    
+    # Define scenario order for consistent plotting
+    scenario_order = ['Baseline', 'Below 2°C', 'Delayed transition', 
+                      'Net Zero 2050', 'Disorderly', 'Current Policies']
+    
+    # Plot each scenario
+    for idx, scenario in enumerate(scenario_order):
+        if idx < len(axes) and scenario in average_paths_df.columns:
+            ax = axes[idx]
+            
+            # Plot average simulated path
+            ax.plot(average_paths_df.index, average_paths_df[scenario], 
+                   label='Avg Simulated Path', color='blue', linewidth=2, alpha=0.8)
+            
+            # Plot original scenario projection
+            if scenario in scenario_projections:
+                proj_data = scenario_projections[scenario]
+                ax.scatter(proj_data.index, proj_data.values, 
+                          label='Scenario Projection', color='red', s=30, marker='o', zorder=5)
+                # Connect the projection points with a dashed line
+                ax.plot(proj_data.index, proj_data.values, 
+                       color='red', linestyle='--', alpha=0.5, linewidth=1)
+            
+            # Formatting
+            ax.set_title(f'{scenario}', fontsize=12, fontweight='bold')
+            ax.set_xlabel('Date', fontsize=10)
+            ax.set_ylabel('SPY Price (USD)', fontsize=10)
+            ax.grid(True, which='both', linestyle='--', linewidth=0.5, alpha=0.3)
+            ax.legend(loc='upper left', fontsize=9)
+            
+            # Format x-axis to show years
+            ax.xaxis.set_major_locator(plt.matplotlib.dates.YearLocator(5))
+            ax.xaxis.set_major_formatter(plt.matplotlib.dates.DateFormatter('%Y'))
+            ax.tick_params(axis='x', rotation=45)
+            
+            # Add final price annotations
+            final_sim_price = average_paths_df[scenario].iloc[-1]
+            ax.text(0.95, 0.95, f'Final Avg: ${final_sim_price:.0f}', 
+                   transform=ax.transAxes, ha='right', va='top',
+                   bbox=dict(boxstyle='round', facecolor='wheat', alpha=0.5),
+                   fontsize=9)
+    
+    # Adjust layout
+    plt.tight_layout(rect=[0, 0.03, 1, 0.96])
+    
+    # Save the figure
+    output_filename = 'spy_scenario_comparison.png'
+    plt.savefig(output_filename, dpi=150, bbox_inches='tight')
+    print(f"\nComparison plot saved as '{output_filename}'")
+    plt.close(fig)  # Close figure instead of showing
+    
+    # ============================================================
+    # CREATE INDIVIDUAL PATHS PLOTS (10 paths per scenario)
+    # ============================================================
+    
+    print("\nCreating individual paths plots...")
+    
+    # Create figure with 2x3 subplots for individual paths
+    fig2, axes2 = plt.subplots(2, 3, figsize=(18, 12))
+    fig2.suptitle(f'SPY Climate Scenarios: Individual Simulated Paths vs Scenario Projection\n(Showing 10 sample paths from {N_SIMULATIONS} Monte Carlo simulations)', 
+                  fontsize=16, fontweight='bold')
+    
+    # Flatten axes for easier iteration
+    axes2 = axes2.flatten()
+    
+    # Number of individual paths to show
+    N_PATHS_TO_SHOW = 10
+    
+    # Plot each scenario with individual paths
+    for idx, scenario in enumerate(scenario_order):
+        if idx < len(axes2) and scenario in all_simulations:
+            ax = axes2[idx]
+            
+            # Get the full simulation data for this scenario
+            full_paths = all_simulations[scenario]
+            
+            # Randomly sample 10 paths to display
+            np.random.seed(42)  # For reproducibility
+            sampled_indices = np.random.choice(full_paths.shape[1], N_PATHS_TO_SHOW, replace=False)
+            
+            # Plot individual simulated paths
+            for i, path_idx in enumerate(sampled_indices):
+                ax.plot(full_paths.index, full_paths.iloc[:, path_idx], 
+                       color='blue', alpha=0.3, linewidth=0.8, 
+                       label='Simulated Paths' if i == 0 else '')
+            
+            # Plot original scenario projection
+            if scenario in scenario_projections:
+                proj_data = scenario_projections[scenario]
+                ax.scatter(proj_data.index, proj_data.values, 
+                          label='Scenario Projection', color='red', s=40, marker='o', zorder=5)
+                # Connect the projection points with a dashed line
+                ax.plot(proj_data.index, proj_data.values, 
+                       color='red', linestyle='--', alpha=0.7, linewidth=2)
+            
+            # Formatting
+            ax.set_title(f'{scenario}', fontsize=12, fontweight='bold')
+            ax.set_xlabel('Date', fontsize=10)
+            ax.set_ylabel('SPY Price (USD)', fontsize=10)
+            ax.grid(True, which='both', linestyle='--', linewidth=0.5, alpha=0.3)
+            ax.legend(loc='upper left', fontsize=9)
+            
+            # Format x-axis to show years
+            ax.xaxis.set_major_locator(plt.matplotlib.dates.YearLocator(5))
+            ax.xaxis.set_major_formatter(plt.matplotlib.dates.DateFormatter('%Y'))
+            ax.tick_params(axis='x', rotation=45)
+            
+            # Add statistics annotation
+            final_prices_sample = full_paths.iloc[-1, sampled_indices]
+            mean_final = final_prices_sample.mean()
+            std_final = final_prices_sample.std()
+            ax.text(0.95, 0.95, f'Sample Mean: ${mean_final:.0f}\nSample Std: ${std_final:.0f}', 
+                   transform=ax.transAxes, ha='right', va='top',
+                   bbox=dict(boxstyle='round', facecolor='wheat', alpha=0.5),
+                   fontsize=9)
+    
+    # Adjust layout
+    plt.tight_layout(rect=[0, 0.03, 1, 0.96])
+    
+    # Save the figure
+    output_filename2 = 'spy_scenario_individual_paths.png'
+    plt.savefig(output_filename2, dpi=150, bbox_inches='tight')
+    print(f"Individual paths plot saved as '{output_filename2}'")
+    plt.close(fig2)  # Close figure instead of showing
+    
+    # Original visualization plots (commented out as requested for single PNG)
+    # plt.figure(figsize=(14, 8))
+    # for scenario in average_paths_df.columns:
+    #     plt.plot(average_paths_df.index, average_paths_df[scenario], label=scenario)
+    # 
+    # plt.title(f'Average Simulated SPY Price Paths (GARCH-GRU Hybrid, N={N_SIMULATIONS})')
+    # plt.xlabel('Date')
+    # plt.ylabel('SPY Price (USD)')
+    # plt.legend()
+    # plt.grid(True, which='both', linestyle='--', linewidth=0.5)
+    # plt.show()
 
-    # Visualization (Log Scale)
-    plt.figure(figsize=(14, 8))
-    for scenario in average_paths_df.columns:
-        plt.plot(average_paths_df.index, average_paths_df[scenario], label=scenario)
-    
-    plt.title(f'Average Simulated SPY Price Paths (Log Scale)')
-    plt.xlabel('Date')
-    plt.ylabel('SPY Price (Log Scale)')
-    plt.yscale('log')
-    plt.legend()
-    plt.grid(True, which='both', linestyle='--', linewidth=0.5)
-    plt.show()
+    # # Visualization (Log Scale)
+    # plt.figure(figsize=(14, 8))
+    # for scenario in average_paths_df.columns:
+    #     plt.plot(average_paths_df.index, average_paths_df[scenario], label=scenario)
+    # 
+    # plt.title(f'Average Simulated SPY Price Paths (Log Scale)')
+    # plt.xlabel('Date')
+    # plt.ylabel('SPY Price (Log Scale)')
+    # plt.yscale('log')
+    # plt.legend()
+    # plt.grid(True, which='both', linestyle='--', linewidth=0.5)
+    # plt.show()
